@@ -19,6 +19,7 @@ use lib_blockchain::transaction::{
 };
 use lib_blockchain::types::{CallPermissions, ContractCall, ContractType};
 use lib_blockchain::{Transaction, TransactionType};
+use lib_crypto::post_quantum::constants::DILITHIUM5_SIGNATURE_BYTES;
 use lib_crypto::types::SignatureAlgorithm;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -637,11 +638,7 @@ pub fn calculate_min_fee_for_tx_hex(tx_hex: &str) -> Result<u64, String> {
     let sig_len = tx.signature.signature.len();
     let pk_len = tx.signature.public_key.dilithium_pk.len();
     if sig_len == 0 || pk_len == 0 {
-        let (expected_sig, _expected_pk) = match tx.signature.algorithm {
-            SignatureAlgorithm::Dilithium5 => (2420usize, 1312usize),
-            _ => (4595usize, 2592usize), // Dilithium5 (identity default)
-        };
-        tx.signature.signature = vec![0u8; expected_sig];
+        tx.signature.signature = vec![0u8; DILITHIUM5_SIGNATURE_BYTES];
         // Fixed arrays already initialized to zeros, just verify length is correct
         assert_eq!(
             tx.signature.public_key.dilithium_pk.len(),
@@ -794,6 +791,12 @@ pub fn build_create_token_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lib_blockchain::transaction::creation::utils::calculate_minimum_fee_with_config;
+    use lib_blockchain::transaction::TxFeeConfig;
+    use std::sync::Mutex;
+
+    /// The fee config is process-wide, so tests that set it must not overlap.
+    static FEE_CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_signature() -> Signature {
         Signature {
@@ -820,6 +823,7 @@ mod tests {
 
     #[test]
     fn fee_config_json_requires_token_creation_fee() {
+        let _guard = FEE_CONFIG_LOCK.lock().unwrap();
         let json = r#"{
             "base_fee": 123,
             "bytes_per_sov": 45,
@@ -838,11 +842,37 @@ mod tests {
 
     #[test]
     fn quote_fee_for_token_creation_uses_canonical_fixed_fee() {
+        let _guard = FEE_CONFIG_LOCK.lock().unwrap();
         set_fee_config(100, 100, 500, 4321);
 
         let fee = calculate_min_fee_for_tx_hex(&token_creation_tx_hex()).unwrap();
 
         assert_eq!(fee, 4321);
+    }
+
+    #[test]
+    fn quote_fee_for_unsigned_tx_matches_node_minimum_once_signed() {
+        let _guard = FEE_CONFIG_LOCK.lock().unwrap();
+        let config = TxFeeConfig::default();
+        set_fee_config(
+            config.base_fee,
+            config.bytes_per_sov,
+            config.witness_cap,
+            DEFAULT_TOKEN_CREATION_FEE as u64,
+        );
+
+        let mut tx =
+            Transaction::new_asset_launch_with_chain_id(0x03, test_signature(), vec![0u8; 600]);
+        let quoted =
+            calculate_min_fee_for_tx_hex(&hex::encode(bincode::serialize(&tx).unwrap())).unwrap();
+
+        let keypair = lib_crypto::generate_keypair().unwrap();
+        tx.signature = keypair.sign(tx.signing_hash().as_bytes()).unwrap();
+
+        assert_eq!(
+            quoted,
+            calculate_minimum_fee_with_config(tx.size(), &config)
+        );
     }
 }
 
